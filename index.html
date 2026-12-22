@@ -744,9 +744,157 @@ function fUpsert(c) {
   for (var i = 0; i < FS.classes.length; i++) if (FS.classes[i].id === c.id) { FS.classes[i] = c; done = true; }
   if (!done) FS.classes.push(c);
 }
+
+/* ---- Lecture d'une liste d'eleves : Word, Excel, texte, CSV ---- */
+var SEXW = {f:'F',fille:'F',feminin:'F','féminin':'F',fem:'F','fém':'F',femme:'F',m:'M',g:'M',garcon:'M','garçon':'M',masculin:'M',masc:'M',homme:'M',h:'M'};
+var HEADW = ['n°','no','num','numero','numéro','nom','noms','prénom','prénoms','prenom','prenoms','sexe','genre','matricule','date','naissance','liste','classe','élèves','eleves','élève','eleve','effectif','observations','obs','de','la','des','du','lieu'];
+function fParseLine(raw) {
+  var s = String(raw).replace(/\u00a0/g, ' ').replace(/[|;,\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!s) return null;
+  var w = s.split(' ').filter(function (x) { return x && !/\d/.test(x) && !/^[-–—_.:()\/*]+$/.test(x); });
+  if (!w.length) return null;
+  var low = w.map(function (x) { return x.toLowerCase().replace(/[.,:;()]/g, ''); });
+  if (low.some(function (x) { return ['lycée','lycee','collège','college','départemental','departemental','année','annee','scolaire','professeur','prof','établissement','etablissement','épreuve','epreuve'].indexOf(x) >= 0; })) return null;
+  w = w.filter(function (x, j) { return ['oui', 'non', 'redoublant', 'nouveau'].indexOf(low[j]) < 0; });
+  if (!w.length) return null;
+  var allHead = w.every(function (x) { return HEADW.indexOf(x.toLowerCase().replace(/[.,:;()]/g, '')) >= 0; });
+  if (allHead) return null;
+  var si = -1, sx = null, i, k;
+  if (w.length > 1) {
+    for (i = w.length - 1; i >= 0; i--) {
+      k = w[i].toLowerCase().replace(/[.,:;()]/g, '');
+      if (SEXW[k]) { si = i; sx = SEXW[k]; break; }
+    }
+  }
+  var nm = w;
+  if (si >= 0) nm = w.filter(function (x, j) { return j !== si; });
+  if (!sx) {
+    var anyHead = w.some(function (x) { return HEADW.indexOf(x.toLowerCase().replace(/[.,:;()]/g, '')) >= 0 && x.toLowerCase() !== 'de' && x.toLowerCase() !== 'du'; });
+    if (anyHead) return null;
+  }
+  var name = nm.join(' ').trim();
+  if (name.replace(/[^A-Za-zÀ-ÿ]/g, '').length < 2) return null;
+  return { n: name, s: sx };
+}
+async function fInflate(u8) {
+  var st = new Blob([u8]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+  return new Uint8Array(await new Response(st).arrayBuffer());
+}
+async function fZipGet(buf, wanted) {
+  var u = new Uint8Array(buf), dv = new DataView(buf), n = u.length, e = -1, i;
+  for (i = n - 22; i >= Math.max(0, n - 66000); i--) { if (dv.getUint32(i, true) === 0x06054b50) { e = i; break; } }
+  if (e < 0) throw new Error('zip');
+  var cnt = dv.getUint16(e + 10, true), off = dv.getUint32(e + 16, true), out = {}, k;
+  for (k = 0; k < cnt; k++) {
+    if (dv.getUint32(off, true) !== 0x02014b50) break;
+    var meth = dv.getUint16(off + 10, true), csz = dv.getUint32(off + 20, true);
+    var nl = dv.getUint16(off + 28, true), el = dv.getUint16(off + 30, true), cl = dv.getUint16(off + 32, true), lo = dv.getUint32(off + 42, true);
+    var name = new TextDecoder().decode(u.subarray(off + 46, off + 46 + nl));
+    if (wanted(name)) {
+      var lnl = dv.getUint16(lo + 26, true), lel = dv.getUint16(lo + 28, true), ds = lo + 30 + lnl + lel;
+      var data = u.subarray(ds, ds + csz);
+      out[name] = meth === 0 ? data : await fInflate(data);
+    }
+    off += 46 + nl + el + cl;
+  }
+  return out;
+}
+function fDocxLines(xml) {
+  var doc = new DOMParser().parseFromString(xml, 'application/xml'), lines = [];
+  function ptext(p) {
+    var t = '';
+    (function walk(n) {
+      for (var c = n.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType !== 1) continue;
+        var ln = c.localName;
+        if (ln === 't') t += c.textContent; else if (ln === 'tab') t += '\t'; else if (ln === 'br' || ln === 'cr') t += ' '; else walk(c);
+      }
+    })(p);
+    return t;
+  }
+  function table(t) {
+    for (var r = t.firstChild; r; r = r.nextSibling) {
+      if (r.nodeType !== 1 || r.localName !== 'tr') continue;
+      var cells = [];
+      for (var c = r.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType !== 1 || c.localName !== 'tc') continue;
+        var parts = [];
+        for (var p = c.firstChild; p; p = p.nextSibling) if (p.nodeType === 1 && p.localName === 'p') parts.push(ptext(p));
+        cells.push(parts.join(' ').trim());
+      }
+      lines.push(cells.join('\t'));
+    }
+  }
+  function block(n) {
+    for (var c = n.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType !== 1) continue;
+      var ln = c.localName;
+      if (ln === 'p') lines.push(ptext(c)); else if (ln === 'tbl') table(c); else if (ln === 'sdt' || ln === 'sdtContent' || ln === 'customXml') block(c);
+    }
+  }
+  var body = doc.getElementsByTagName('w:body')[0] || doc.documentElement;
+  block(body);
+  return lines;
+}
+function fXlsxLines(sheetXml, sharedXml) {
+  var sst = [];
+  if (sharedXml) {
+    var sd = new DOMParser().parseFromString(sharedXml, 'application/xml'), si = sd.getElementsByTagName('si');
+    for (var i = 0; i < si.length; i++) sst.push(Array.prototype.map.call(si[i].getElementsByTagName('t'), function (x) { return x.textContent; }).join(''));
+  }
+  var d = new DOMParser().parseFromString(sheetXml, 'application/xml'), rows = d.getElementsByTagName('row'), lines = [];
+  for (var r = 0; r < rows.length; r++) {
+    var cs = rows[r].getElementsByTagName('c'), cells = [];
+    for (var c = 0; c < cs.length; c++) {
+      var t = cs[c].getAttribute('t'), v = cs[c].getElementsByTagName('v')[0], val = '';
+      if (t === 's' && v) val = sst[parseInt(v.textContent, 10)] || '';
+      else if (t === 'inlineStr') val = Array.prototype.map.call(cs[c].getElementsByTagName('t'), function (x) { return x.textContent; }).join('');
+      else if (v) val = v.textContent;
+      cells.push(val);
+    }
+    lines.push(cells.join('\t'));
+  }
+  return lines;
+}
+async function fImportOther(f) {
+  var ext = (f.name.split('.').pop() || '').toLowerCase(), lines = [], buf, z;
+  try {
+    if (ext === 'docx' || ext === 'docm' || ext === 'dotx') {
+      buf = await f.arrayBuffer();
+      z = await fZipGet(buf, function (n) { return n === 'word/document.xml'; });
+      if (!z['word/document.xml']) throw new Error('docx');
+      lines = fDocxLines(new TextDecoder('utf-8').decode(z['word/document.xml']));
+    } else if (ext === 'xlsx' || ext === 'xlsm') {
+      buf = await f.arrayBuffer();
+      z = await fZipGet(buf, function (n) { return /^xl\/worksheets\/sheet\d+\.xml$/.test(n) || n === 'xl/sharedStrings.xml'; });
+      var sheets = Object.keys(z).filter(function (n) { return n.indexOf('worksheets') > 0; }).sort();
+      if (!sheets.length) throw new Error('xlsx');
+      lines = fXlsxLines(new TextDecoder('utf-8').decode(z[sheets[0]]), z['xl/sharedStrings.xml'] ? new TextDecoder('utf-8').decode(z['xl/sharedStrings.xml']) : '');
+    } else if (ext === 'pdf') {
+      toast("Un PDF ne peut pas être lu de façon sûre. Ouvrez-le, copiez les noms, puis collez-les ici. Ou enregistrez la liste en Word (.docx).", 7000);
+      $('fpaste').closest('details').open = true; $('fpaste').hidden = false; return;
+    } else if (ext === 'doc') {
+      toast("Ancien format Word (.doc) non lu. Dans Word : Fichier, Enregistrer sous, puis choisissez .docx.", 6000); return;
+    } else {
+      buf = await f.arrayBuffer();
+      var txt;
+      try { txt = new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch (e0) { txt = new TextDecoder('windows-1252').decode(buf); }
+      lines = txt.replace(/^\uFEFF/, '').split(/\r?\n/);
+    }
+  } catch (e) { toast("Fichier non lu. Utilisez un fichier Word (.docx), Excel (.xlsx), texte ou CSV, ou collez les noms.", 6000); return; }
+  var out = [], unk = 0;
+  lines.forEach(function (l) { var r = fParseLine(l); if (!r) return; if (!r.s) unk++; out.push(r.n + ' ' + (r.s || '?')); });
+  if (!out.length) { toast("Aucun nom trouvé dans ce fichier. Collez les noms à la main.", 6000); $('fpaste').closest('details').open = true; $('fpaste').hidden = false; return; }
+  $('fp_nom').value = f.name.replace(/\.[^.]+$/, '').replace(/[_]+/g, ' ').trim();
+  $('fp_txt').value = out.join('\n');
+  $('fpaste').closest('details').open = true; $('fpaste').hidden = false;
+  try { $('fpaste').scrollIntoView({ block: 'start' }); } catch (e2) {}
+  toast(out.length + ' élèves lus.' + (unk ? ' ' + unk + ' sans sexe (marqués ?) : écrivez F ou M.' : ' Vérifiez, choisissez le niveau et la classe, puis ajoutez.'), 7000);
+}
 $('fimport').addEventListener('click', function () { $('ffile').click(); });
 $('ffile').addEventListener('change', function () {
   var f = $('ffile').files && $('ffile').files[0]; if (!f) return;
+  if (!/\.json$/i.test(f.name)) { fImportOther(f); $('ffile').value = ''; return; }
   var rd = new FileReader();
   rd.onload = function () {
     try {
@@ -772,15 +920,16 @@ $('fp_niv').addEventListener('change', fFillPasteClasses);
 $('fp_add').addEventListener('click', function () {
   var nom = $('fp_nom').value.trim();
   if (!nom) { toast('Écrivez le nom de la classe'); return; }
-  var eleves = [], bad = 0;
+  var eleves = [], bad = 0, unk = 0, firstUnk = '';
   $('fp_txt').value.split(/\r?\n/).forEach(function (line) {
-    line = line.replace(/^\s*\d+\s*[.)\-]?\s+/, '').trim();
-    if (!line) return;
-    var m = line.match(/^(.*?)[\s;,\t]+([FfMmGg])$/);
-    if (!m || !m[1].trim()) { bad++; return; }
-    eleves.push([m[1].trim().replace(/\s+/g, ' '), /f/i.test(m[2]) ? 'F' : 'M']);
+    var q = line.trim(); if (!q) return;
+    if (/(^|\s)\?$/.test(q)) { unk++; if (!firstUnk) firstUnk = q.replace(/\s*\?$/, ''); return; }
+    var r = fParseLine(line); if (!r) return;
+    if (!r.s) { unk++; if (!firstUnk) firstUnk = r.n; return; }
+    eleves.push([r.n, r.s]);
   });
-  if (!eleves.length) { toast('Aucun élève lu. Un élève par ligne : NOM Prénoms, puis F ou M.', 4500); return; }
+  if (unk) { toast(unk + ' élève(s) sans F ou M, par exemple « ' + firstUnk + ' ». Écrivez F ou M à la fin de la ligne, ou supprimez la ligne.', 7000); return; }
+  if (!eleves.length) { toast('Aucun élève lu. Un élève par ligne : NOM Prénoms, puis F ou M (ou Fille, Garçon).', 4500); return; }
   var id = 'c' + Date.now().toString(36);
   for (var i = 0; i < FS.classes.length; i++) if (FS.classes[i].nom === nom) id = FS.classes[i].id;
   fUpsert({ id: id, nom: nom, niveau: $('fp_niv').value, classe: $('fp_cl').value, eleves: eleves });
